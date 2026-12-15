@@ -1,10 +1,22 @@
 from flask import Flask, render_template, request, redirect, session, url_for
 import sqlite3
 import hashlib
+import hmac
 import os
+from datetime import timedelta
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "opd_secret_key_change_in_prod")
+_secret_key = os.environ.get("SECRET_KEY")
+if not _secret_key and os.environ.get("FLASK_ENV") == "production":
+    raise RuntimeError("SECRET_KEY must be configured in production.")
+app.secret_key = _secret_key or os.urandom(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("FLASK_ENV") == "production",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+)
 
 def get_db():
     conn = sqlite3.connect("hospital.db")
@@ -12,7 +24,15 @@ def get_db():
     return conn
 
 def hash_password(password):
-    return hashlib.sha256(password.encode()).hexdigest()
+    return generate_password_hash(password, method="scrypt")
+
+def verify_password(stored_hash, password):
+    if not stored_hash:
+        return False
+    if stored_hash.startswith(("scrypt:", "pbkdf2:")):
+        return check_password_hash(stored_hash, password)
+    legacy = hashlib.sha256(password.encode()).hexdigest()
+    return hmac.compare_digest(stored_hash, legacy)
 
 
 @app.route("/")
@@ -48,13 +68,18 @@ def login_patient():
     error = None
     if request.method == "POST":
         db = get_db()
-        user = db.execute(
-            "SELECT * FROM patients WHERE phone=? AND password=?",
-            (request.form["phone"], hash_password(request.form["password"]))
-        ).fetchone()
+        user = db.execute("SELECT * FROM patients WHERE phone=?", (request.form["phone"],)).fetchone()
+        if user and verify_password(user["password"], request.form["password"]):
+            if not user["password"].startswith(("scrypt:", "pbkdf2:")):
+                db.execute("UPDATE patients SET password=? WHERE id=?", (hash_password(request.form["password"]), user["id"]))
+                db.commit()
+        else:
+            user = None
         db.close()
         if user:
-            session["patient_id"] = user[0]
+            session.clear()
+            session.permanent = True
+            session["patient_id"] = user["id"]
             return redirect(url_for("patient_dashboard"))
         error = "Invalid phone number or password."
     return render_template("login_patient.html", error=error)
@@ -77,6 +102,10 @@ def patient_dashboard():
 @app.route("/register/doctor", methods=["GET", "POST"])
 def register_doctor():
     if request.method == "POST":
+        registration_code = request.form.get("registration_code", "")
+        configured_code = os.environ.get("DOCTOR_REGISTRATION_CODE", "")
+        if not configured_code or not hmac.compare_digest(registration_code, configured_code):
+            return render_template("register_doctor.html", error="Doctor registration requires an administrator-issued code."), 403
         db = get_db()
         db.execute(
             "INSERT INTO doctors VALUES (NULL, ?, ?, ?, 1)",
@@ -93,13 +122,18 @@ def login_doctor():
     error = None
     if request.method == "POST":
         db = get_db()
-        doctor = db.execute(
-            "SELECT * FROM doctors WHERE name=? AND password=?",
-            (request.form["name"], hash_password(request.form["password"]))
-        ).fetchone()
+        doctor = db.execute("SELECT * FROM doctors WHERE name=?", (request.form["name"],)).fetchone()
+        if doctor and verify_password(doctor["password"], request.form["password"]):
+            if not doctor["password"].startswith(("scrypt:", "pbkdf2:")):
+                db.execute("UPDATE doctors SET password=? WHERE id=?", (hash_password(request.form["password"]), doctor["id"]))
+                db.commit()
+        else:
+            doctor = None
         db.close()
         if doctor:
-            session["doctor_id"] = doctor[0]
+            session.clear()
+            session.permanent = True
+            session["doctor_id"] = doctor["id"]
             return redirect(url_for("doctor_dashboard"))
         error = "Invalid name or password."
     return render_template("login_doctor.html", error=error)
@@ -145,7 +179,11 @@ def login_inventory():
     if request.method == "POST":
         manager_id = request.form.get("manager_id", "")
         password = request.form.get("password", "")
-        if manager_id == "admin" and password == "admin123":
+        configured_id = os.environ.get("INVENTORY_MANAGER_ID", "")
+        configured_password = os.environ.get("INVENTORY_MANAGER_PASSWORD", "")
+        if configured_id and len(configured_password) >= 12 and hmac.compare_digest(manager_id, configured_id) and hmac.compare_digest(password, configured_password):
+            session.clear()
+            session.permanent = True
             session["inventory_manager"] = True
             return redirect(url_for("inventory"))
         error = "Invalid Manager ID or password."
